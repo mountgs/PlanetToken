@@ -131,6 +131,8 @@ func responsesEventHasSemanticOutput(payload gjson.Result) bool {
 	case "codex.rate_limits", "response.created", "response.queued", "response.in_progress",
 		"response.error", "response.failed", "error":
 		return false
+	case "response.metadata", "codex.response.metadata":
+		return !isResponsesMetadataPrelude(payload)
 	case "response.completed":
 		return true
 	case "response.output_item.added":
@@ -159,6 +161,47 @@ func responsesEventHasSemanticOutput(payload gjson.Result) bool {
 	// Unknown non-empty events conservatively commit output. Replaying after a
 	// newly introduced semantic event is more dangerous than losing failover.
 	return eventType != ""
+}
+
+// Buffer metadata that only identifies the attempt. Other metadata can carry
+// turn state or instructions for the client and must not be dropped on failover.
+func isResponsesMetadataPrelude(payload gjson.Result) bool {
+	for name, value := range payload.Map() {
+		switch name {
+		case "type", "response_id":
+			if value.Type != gjson.String {
+				return false
+			}
+		case "sequence_number":
+			if value.Type != gjson.Number {
+				return false
+			}
+		case "metadata":
+			if !isEmptyResponsesMetadata(value) {
+				return false
+			}
+		case "response":
+			if !value.IsObject() {
+				return false
+			}
+			for field, detail := range value.Map() {
+				if field == "id" && detail.Type == gjson.String {
+					continue
+				}
+				if field == "metadata" && isEmptyResponsesMetadata(detail) {
+					continue
+				}
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isEmptyResponsesMetadata(value gjson.Result) bool {
+	return value.Type == gjson.Null || value.IsObject() && len(value.Map()) == 0
 }
 
 func normalizeResponsesTransientFailure(data string, upstreamErr *codexResponsesUpstreamError) string {

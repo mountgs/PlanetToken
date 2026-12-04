@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayhelper "github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -21,6 +23,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
+
+var responsesEventName = regexp.MustCompile(`^(response|codex|responsesapi)(\.[a-z_]{1,32}){1,5}$`)
 
 func handleResponsesNonStream(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
@@ -70,6 +74,7 @@ func handleResponsesStream(c *gin.Context, resp *http.Response, info *relaycommo
 	var pending []pendingEvent
 	pendingBytes := 0
 	semanticOutput := false
+	firstOutputEvent, firstOutputReason := "unknown", "event"
 	terminalEventSeen := false
 	var streamAPIError *types.NewAPIError
 	flushPending := func() {
@@ -89,6 +94,9 @@ func handleResponsesStream(c *gin.Context, resp *http.Response, info *relaycommo
 				sr.Stop(streamAPIError)
 				return
 			}
+			if upstreamErr.statusCode == http.StatusServiceUnavailable {
+				logger.LogWarn(c, common.LogText("Codex SSE overloaded after stream output committed (event=%s, reason=%s)", firstOutputEvent, firstOutputReason))
+			}
 			sr.Error(upstreamErr)
 			flushPending()
 			writeResponsesStreamPayload(c, eventType, normalizeResponsesTransientFailure(data, upstreamErr))
@@ -104,6 +112,12 @@ func handleResponsesStream(c *gin.Context, resp *http.Response, info *relaycommo
 		} else {
 			if !semanticOutput {
 				semanticOutput = true
+				if responsesEventName.MatchString(eventType) {
+					firstOutputEvent = eventType
+				}
+				if !startsSemanticOutput {
+					firstOutputReason = "pending_event_limit"
+				}
 				c.Set(constant.ContextKeyResponsesSemanticOutput, true)
 				flushPending()
 			}
@@ -136,35 +150,43 @@ func handleResponsesStream(c *gin.Context, resp *http.Response, info *relaycommo
 		}
 	})
 
-	if streamAPIError != nil {
-		if c.Writer.Written() {
-			c.Set(constant.ContextKeyResponsesStreamCommitted, true)
-		}
-		return nil, streamAPIError
-	}
-	if !terminalEventSeen && c.Request.Context().Err() == nil {
+	if streamAPIError == nil && !terminalEventSeen && c.Request.Context().Err() == nil {
 		unexpectedEnd := fmt.Errorf("codex stream ended before response.completed")
 		if !semanticOutput {
-			if c.Writer.Written() {
-				c.Set(constant.ContextKeyResponsesStreamCommitted, true)
-			}
-			return nil, types.NewOpenAIError(
+			streamAPIError = types.NewOpenAIError(
 				unexpectedEnd,
 				types.ErrorCodeBadResponseBody,
 				http.StatusServiceUnavailable,
 				types.ErrOptionWithSameChannelRetry(),
 			)
+		} else {
+			if info.StreamStatus != nil {
+				info.StreamStatus.RecordError(unexpectedEnd.Error())
+			}
+			writeResponsesStreamPayload(c, "error", normalizeResponsesTransientFailure(
+				`{"type":"error","error":{"message":"upstream stream ended unexpectedly"}}`,
+				&codexResponsesUpstreamError{
+					message:          "upstream stream ended unexpectedly",
+					retryNextChannel: true,
+				},
+			))
 		}
-		if info.StreamStatus != nil {
-			info.StreamStatus.RecordError(unexpectedEnd.Error())
+	}
+	if streamAPIError != nil {
+		header := c.Writer.Header()
+		if c.Writer.Written() {
+			c.Set(constant.ContextKeyResponsesStreamCommitted, true)
+			// A heartbeat can publish upstream turn state before the first event.
+			if header.Get("X-Codex-Turn-State") != "" {
+				types.ErrOptionWithSkipRetry()(streamAPIError)
+				logger.LogWarn(c, common.LogText("Codex SSE retry skipped after turn state was committed"))
+			}
+		} else {
+			// The next attempt supplies its own protocol headers.
+			header.Del("X-Codex-Turn-State")
+			header.Del("X-Reasoning-Included")
 		}
-		writeResponsesStreamPayload(c, "error", normalizeResponsesTransientFailure(
-			`{"type":"error","error":{"message":"upstream stream ended unexpectedly"}}`,
-			&codexResponsesUpstreamError{
-				message:          "upstream stream ended unexpectedly",
-				retryNextChannel: true,
-			},
-		))
+		return nil, streamAPIError
 	}
 
 	if usage.CompletionTokens == 0 {

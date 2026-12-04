@@ -27,6 +27,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
@@ -1435,17 +1436,25 @@ func TestResponsesHTTPOverloadFailover(t *testing.T) {
 	common.ResponsesChannelCooldownSeconds = 0
 	t.Cleanup(func() { common.ResponsesChannelCooldownSeconds = previousCooldown })
 	for _, tc := range []struct {
-		name                                                              string
-		alternative, semantic, exhausted, budgetExpired, noChannelRetries bool
-		contextFields, input                                              string
-		wantOriginal, wantAlternative                                     int64
+		name                                                    string
+		alternative, exhausted, budgetExpired, noChannelRetries bool
+		contextFields, input, prelude                           string
+		wantTerminalEvent                                       string
+		waitForPing, omitOriginalTurnState                      bool
+		wantOriginal, wantAlternative                           int64
 	}{
 		{name: "prefer alternative", alternative: true, wantOriginal: 1, wantAlternative: 1},
+		{name: "metadata before overload allows failover", alternative: true, prelude: `{"type":"response.metadata","response":{"id":"overloaded","metadata":{}}}`, wantOriginal: 1, wantAlternative: 1},
+		{name: "codex metadata before overload allows failover", alternative: true, prelude: `{"type":"codex.response.metadata","response_id":"overloaded","sequence_number":3,"metadata":{}}`, wantOriginal: 1, wantAlternative: 1},
+		{name: "heartbeat alone allows failover", alternative: true, waitForPing: true, omitOriginalTurnState: true, wantOriginal: 1, wantAlternative: 1},
+		{name: "heartbeat with published turn state prevents replay", alternative: true, waitForPing: true, wantTerminalEvent: "error", wantOriginal: 1},
 		{name: "retry original without alternative", wantOriginal: 2},
-		{name: "never replay semantic output", alternative: true, semantic: true, wantOriginal: 1},
+		{name: "never replay text output", alternative: true, prelude: `{"type":"response.output_text.delta","delta":"hello"}`, wantTerminalEvent: "response.output_text.delta", wantOriginal: 1},
+		{name: "never replay tool calls", alternative: true, prelude: `{"type":"response.output_item.added","item":{"type":"function_call","call_id":"tool-call"}}`, wantTerminalEvent: "response.output_item.added", wantOriginal: 1},
+		{name: "preserve metadata carrying stream instructions", alternative: true, prelude: `{"type":"response.metadata","metadata":{"type":"safety_buffering"}}`, wantTerminalEvent: "response.metadata", wantOriginal: 1},
 		{name: "exhausted preserves overload", exhausted: true, wantOriginal: 2},
 		{name: "stored response stays on original", alternative: true, contextFields: `,"previous_response_id":"resp-stored"`, wantOriginal: 2},
-		{name: "encrypted reasoning stays on original", alternative: true, input: `[{"type":"reasoning","encrypted_content":"opaque"}]`, wantOriginal: 2},
+		{name: "encrypted reasoning stays on original", alternative: true, input: `[{"type":"reasoning","encrypted_content":"opaque"}]`, prelude: `{"type":"response.metadata","response_id":"overloaded"}`, wantOriginal: 2},
 		{name: "expired independent window", alternative: true, budgetExpired: true, wantOriginal: 1},
 		{name: "same channel budget remains independent", alternative: true, noChannelRetries: true, wantOriginal: 2},
 	} {
@@ -1462,6 +1471,11 @@ func TestResponsesHTTPOverloadFailover(t *testing.T) {
 			if tc.budgetExpired {
 				common.ResponsesRetryMaxDurationSeconds = 1
 			}
+			settings := operation_setting.GetGeneralSetting()
+			previousPing, previousInterval := settings.PingIntervalEnabled, settings.PingIntervalSeconds
+			settings.PingIntervalEnabled, settings.PingIntervalSeconds = tc.waitForPing, 1
+			t.Cleanup(func() { settings.PingIntervalEnabled, settings.PingIntervalSeconds = previousPing, previousInterval })
+			clientReceivedPing := make(chan struct{})
 			var original, alternative atomic.Int64
 			completed := `{"type":"response.completed","response":{"id":"recovered","status":"completed","usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`
 			fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
@@ -1470,13 +1484,24 @@ func TestResponsesHTTPOverloadFailover(t *testing.T) {
 					_, _ = fmt.Fprintf(w, "data: %s\n\n", completed)
 					return
 				}
+				if !tc.omitOriginalTurnState {
+					w.Header().Set("X-Codex-Turn-State", "original-turn-state")
+				}
 				if tc.budgetExpired {
 					time.Sleep(1100 * time.Millisecond)
 				}
 				_, _ = fmt.Fprint(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"overloaded\"}}\n\n")
 				_, _ = fmt.Fprint(w, "data: {\"type\":\"codex.rate_limits\",\"rate_limits\":{}}\n\n")
-				if tc.semantic {
-					_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n")
+				if tc.prelude != "" {
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", tc.prelude)
+				}
+				if tc.waitForPing {
+					w.(http.Flusher).Flush()
+					select {
+					case <-clientReceivedPing:
+					case <-r.Context().Done():
+						return
+					}
 				}
 				_, _ = fmt.Fprint(w, "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"overloaded\",\"status\":\"failed\",\"error\":{\"message\":\"Our servers are currently overloaded. Please try again later.\"}}}\n\n")
 			}
@@ -1487,6 +1512,7 @@ func TestResponsesHTTPOverloadFailover(t *testing.T) {
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					alternative.Add(1)
 					w.Header().Set("Content-Type", "text/event-stream")
+					w.Header().Set("X-Codex-Turn-State", "recovered-turn-state")
 					_, _ = fmt.Fprintf(w, "data: %s\n\n", completed)
 				}))
 				t.Cleanup(upstream.Close)
@@ -1508,6 +1534,14 @@ func TestResponsesHTTPOverloadFailover(t *testing.T) {
 			request.Header.Set("Content-Type", "application/json")
 			response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
 			require.NoError(t, err)
+			defer response.Body.Close()
+			if tc.waitForPing {
+				ping := make([]byte, len(": PING\n\n"))
+				_, err := io.ReadFull(response.Body, ping)
+				close(clientReceivedPing)
+				require.NoError(t, err)
+				require.Equal(t, ": PING\n\n", string(ping))
+			}
 			body, err := io.ReadAll(response.Body)
 			require.NoError(t, err)
 			require.NoError(t, response.Body.Close())
@@ -1520,6 +1554,7 @@ func TestResponsesHTTPOverloadFailover(t *testing.T) {
 			assert.Equal(t, tc.wantAlternative, alternative.Load())
 			if tc.exhausted || tc.budgetExpired {
 				assert.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
+				assert.Empty(t, response.Header.Values("X-Codex-Turn-State"))
 				assert.Contains(t, string(body), "overloaded")
 				assert.NotContains(t, string(body), "no available channel")
 				require.Eventually(t, func() bool {
@@ -1531,7 +1566,20 @@ func TestResponsesHTTPOverloadFailover(t *testing.T) {
 				return
 			}
 			assert.Equal(t, http.StatusOK, response.StatusCode)
-			if !tc.semantic {
+			if tc.wantTerminalEvent != "" {
+				assert.Equal(t, []string{"original-turn-state"}, response.Header.Values("X-Codex-Turn-State"))
+				assert.Contains(t, string(body), "overloaded")
+				if tc.waitForPing {
+					assert.Contains(t, string(body), "data: [DONE]")
+				} else {
+					assert.Contains(t, string(body), "event: "+tc.wantTerminalEvent+"\n")
+					assert.Contains(t, string(body), "event: response.failed\n")
+				}
+				assert.NotContains(t, string(body), "recovered")
+			} else {
+				if tc.wantAlternative > 0 && !tc.waitForPing {
+					assert.Equal(t, []string{"recovered-turn-state"}, response.Header.Values("X-Codex-Turn-State"))
+				}
 				assert.Contains(t, string(body), "recovered")
 				assert.NotContains(t, string(body), "overloaded")
 				fixture.closeAndWait(t)

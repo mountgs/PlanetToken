@@ -1,4 +1,4 @@
-name: Publish Codex model groups
+name: Publish Codex SSE overload failover
 
 on:
   push:
@@ -50,9 +50,9 @@ jobs:
           if go test -json -p 1 ./... -count=1 -timeout 6m > current-tests.json; then
             echo "Full backend suite passed" >> "$GITHUB_STEP_SUMMARY"
           else
-            git fetch --depth=1 origin 313d342447c1f64516c36c6e6518d5e6028860bd
+            git fetch --depth=1 origin 448cc7739273bfbfe51d4f5aaa42a4ba5d886230
             mkdir -p .local-tests/production-baseline
-            git archive 313d342447c1f64516c36c6e6518d5e6028860bd | tar -x -C .local-tests/production-baseline
+            git archive 448cc7739273bfbfe51d4f5aaa42a4ba5d886230 | tar -x -C .local-tests/production-baseline
             mkdir -p .local-tests/production-baseline/web/dist
             touch .local-tests/production-baseline/web/dist/index.html
             (cd .local-tests/production-baseline && go test -json -p 1 ./... -count=1 -timeout 6m) > baseline-tests.json || true
@@ -81,7 +81,7 @@ jobs:
       - name: Set image version
         id: version
         run: |
-          VERSION="codex-model-groups-20261118-${GITHUB_SHA::9}"
+          VERSION="codex-sse-failover-20261204-${GITHUB_SHA::9}"
           printf '%s' "$VERSION" > VERSION
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Set up Docker Buildx
@@ -126,4 +126,4 @@ jobs:
           docker save "ghcr.io/mountgs/planet-token:${VERSION}" | gzip -1 > image.tar.gz
           sha256sum image.tar.gz > SHA256SUMS
           printf '%s\n' "ghcr.io/mountgs/planet-token@${DIGEST}" > image-reference.txt
-          gh release create "$VERSION" image.tar.gz SHA256SUMS image-reference.txt --target "$GITHUB_SHA" --title "$VERSION" --notes "Codex channel model groups and suffix-based upstream synchronization. Exact source: $GITHUB_SHA" --prerelease
+          gh release create "$VERSION" image.tar.gz SHA256SUMS image-reference.txt --target "$GITHUB_SHA" --title "$VERSION" --notes "Codex Responses SSE overload failover after non-output metadata. Exact source: $GITHUB_SHA" --prerelease

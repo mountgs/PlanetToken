@@ -420,7 +420,7 @@
         "feat-codex-008"
       ],
       "status": "in-progress",
-      "evidence": "2026-11-16: Red regression reproduced codex.rate_limits metadata committing output before overload. Fixed nonsemantic classification, probe-and-retain alternative routing, fallback backoff, original 503 preservation and opaque-context protection. Eight HTTP scenarios and affected service/codex/openai/relay tests pass on Windows. Existing accounting suite failures reproduced on unchanged production 5cf1963eb; full Windows tests run and remain non-green due existing controller/HTTP2 failures. Production Nginx /v1/ and /openai/ read timeout 1860s applied after isolated 65.069s response test; nginx -t and health pass. Backend Linux baseline comparison, image build and rollout pending."
+      "evidence": "2026-12-04: Production 448cc7739 already contains the November failover fix. Reproduced a separate HTTP 200 SSE failure using attempt-only response.metadata followed by overload. Buffered both known metadata forms when they carry only attempt identity, preserved replay constraints, cleared uncommitted upstream headers and added a diagnostic for post-output overload. Focused HTTP and affected package tests passed. Full Windows tests remain non-green. The revoked-credentials panic also occurs on unchanged HEAD. December production event sequences were unavailable and the new patch is local. See progress.md."
     },
     {
       "id": "feat-codex-model-groups",
